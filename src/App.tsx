@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import logo from './assets/logo.png';
 import { getLayoutDimensions, getPaperAspectRatio, getPreviewDimensions, PAPER_SPECS } from './domain/layout';
 import { calculatePrintCosts, isColorPage } from './domain/pricing';
+import { WordCraftEditorTab, WordCraftEditorHandle } from './components/WordCraftEditorTab';
+import { EditorFilesSidebar, EditorSidebarAsset } from './components/EditorFilesSidebar';
 import uploadFormats from '../upload_formats.json';
 import versionManifest from '../version.json';
 
@@ -45,6 +47,17 @@ declare global {
       exportCorteCSV?: () => Promise<{ success: boolean; filePath?: string; canceled?: boolean; error?: string }>;
       selectFiles: () => Promise<string[]>;
       convertOffice: (filePath: string) => Promise<any>;
+      openWordCraft: (filePath?: string) => Promise<{ success: boolean; message?: string }>;
+      analyzeWordCraftPages?: (pages: Array<{ pageIndex: number; base64Png: string }>) => Promise<Array<{
+        pageIndex: number;
+        image_path: string;
+        esColor: boolean;
+        cobertura: number;
+        pctColor: number;
+        esAltaDensidadBN: boolean;
+      }>>;
+      copyImageToClipboard?: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+      readFileBytes?: (filePath: string, options?: { asPng?: boolean }) => Promise<{ success: boolean; name?: string; base64?: string; error?: string }>;
       printTicket: (saleData: any, printerName?: string) => Promise<any>;
       printDocument: (jobData: any) => Promise<any>;
       getLearningModel: () => Promise<any>;
@@ -95,7 +108,18 @@ interface PricingConfig {
 
 const App: React.FC = () => {
   // Navigation
-  const [activeTab, setActiveTab] = useState<'scan' | 'history'>('scan');
+  const [activeTab, setActiveTab] = useState<'scan' | 'editor' | 'history'>('scan');
+  const [hasOpenedEditor, setHasOpenedEditor] = useState<boolean>(false);
+  const [isEditorFullscreen, setIsEditorFullscreen] = useState<boolean>(false);
+  const [isSyncingWordCraft, setIsSyncingWordCraft] = useState<boolean>(false);
+  const [wordCraftDirty, setWordCraftDirty] = useState<boolean>(false);
+  const wordCraftRef = useRef<WordCraftEditorHandle | null>(null);
+  const WORDCRAFT_DOC_PATH = 'wordcraft://Documento_WordCraft.docx';
+
+  const openEditorTab = useCallback(() => {
+    setHasOpenedEditor(true);
+    setActiveTab('editor');
+  }, []);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => (
     localStorage.getItem('theme') as 'dark' | 'light' || 'dark'
   ));
@@ -790,6 +814,156 @@ const App: React.FC = () => {
     setCopies(1);
   };
 
+  // WordCraft <-> Print Manager integration helpers
+  const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'tif', 'tiff', 'heic', 'heif', 'avif']);
+  const EDITABLE_DOC_EXTS = new Set(['docx', 'doc', 'odt', 'rtf', 'txt', 'md', 'html']);
+
+  const editorSidebarAssets: EditorSidebarAsset[] = React.useMemo(() => {
+    const seen = new Set<string>();
+    const assets: EditorSidebarAsset[] = [];
+
+    const addPath = (filePath: string, previewImg?: string) => {
+      if (!filePath || filePath === WORDCRAFT_DOC_PATH || seen.has(filePath)) return;
+      seen.add(filePath);
+      const name = filePath.split(/[\\/]/).pop() || filePath;
+      const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : '';
+      assets.push({
+        path: filePath,
+        name,
+        imagePath: previewImg,
+        isImage: IMAGE_EXTS.has(ext),
+        isEditableDoc: EDITABLE_DOC_EXTS.has(ext),
+      });
+    };
+
+    analysisResults.forEach((p) => {
+      if (p.path !== WORDCRAFT_DOC_PATH && !seen.has(p.path)) {
+        addPath(p.path, p.imagePath);
+      }
+    });
+    files.forEach((f) => addPath(f));
+
+    return assets;
+  }, [files, analysisResults]);
+
+  const syncWordCraftToScanner = useCallback(async (forceNotify = false) => {
+    if (!hasOpenedEditor || !wordCraftRef.current || !window.electronAPI?.analyzeWordCraftPages) {
+      return;
+    }
+    if (!forceNotify && !wordCraftRef.current.isReady() && !wordCraftDirty) {
+      return;
+    }
+    setIsSyncingWordCraft(true);
+    try {
+      const rendered = await wordCraftRef.current.renderPages();
+      if (!rendered.ok || !rendered.pages || rendered.pages.length === 0) {
+        if (forceNotify) {
+          showToast(rendered.error || 'No hay páginas en el editor para previsualizar.', 'info');
+        }
+        return;
+      }
+
+      const analyzed = await window.electronAPI.analyzeWordCraftPages(rendered.pages);
+      if (!analyzed || analyzed.length === 0) return;
+
+      const wcPages: PageAnalysis[] = analyzed.map((p, idx) => ({
+        path: WORDCRAFT_DOC_PATH,
+        pageIndex: typeof p.pageIndex === 'number' ? p.pageIndex : idx,
+        imagePath: p.image_path,
+        esColor: Boolean(p.esColor),
+        cobertura: Number(p.cobertura || 0),
+        pctColor: Number(p.pctColor || 0),
+        esAltaDensidadBN: Boolean(p.esAltaDensidadBN),
+        isDocumentPage: true,
+        rotation: 0,
+        quantity: 1,
+        copiesPerPage: 1,
+      }));
+
+      setAnalysisResults((prev) => {
+        const others = prev.filter((item) => item.path !== WORDCRAFT_DOC_PATH);
+        return [...wcPages, ...others];
+      });
+      setSelectedPage(wcPages[0]);
+      setPreviewPage(1);
+      setWordCraftDirty(false);
+
+      if (forceNotify) {
+        showToast(
+          `Documento del editor sincronizado (${wcPages.length} ${wcPages.length === 1 ? 'página' : 'páginas'}) con vista previa y precio.`,
+          'success'
+        );
+      }
+    } catch (err: any) {
+      console.error('Error sincronizando WordCraft:', err);
+      if (forceNotify) {
+        showToast(`Error al sincronizar el editor: ${err?.message || err}`, 'error');
+      }
+    } finally {
+      setIsSyncingWordCraft(false);
+    }
+  }, [hasOpenedEditor, wordCraftDirty]);
+
+  const switchToScanTab = useCallback(async () => {
+    const comingFromEditor = activeTab === 'editor';
+    setActiveTab('scan');
+    if (comingFromEditor && hasOpenedEditor) {
+      await syncWordCraftToScanner(false);
+    }
+  }, [activeTab, hasOpenedEditor, syncWordCraftToScanner]);
+
+  const handleSyncAndPreviewFromEditor = useCallback(async () => {
+    setActiveTab('scan');
+    await syncWordCraftToScanner(true);
+  }, [syncWordCraftToScanner]);
+
+  const handleCopyAssetImage = useCallback(async (filePath: string) => {
+    if (!window.electronAPI?.copyImageToClipboard) return;
+    const res = await window.electronAPI.copyImageToClipboard(filePath);
+    if (res.success) {
+      showToast('Imagen copiada al portapapeles. Pégala en el editor con Ctrl+V.', 'success');
+    } else {
+      showToast(`No se pudo copiar la imagen: ${res.error || 'Error desconocido'}`, 'error');
+    }
+  }, []);
+
+  const handleInsertAssetImage = useCallback(async (filePath: string) => {
+    if (!wordCraftRef.current) return;
+    const ok = await wordCraftRef.current.insertImageFromPath(filePath);
+    if (ok) {
+      showToast('Imagen insertada en el documento.', 'success');
+    } else {
+      // Fallback: copy to clipboard so user can paste immediately
+      await handleCopyAssetImage(filePath);
+    }
+  }, [handleCopyAssetImage]);
+
+  const handleOpenAssetDocument = useCallback(async (filePath: string) => {
+    if (!wordCraftRef.current) return;
+    const ok = await wordCraftRef.current.openDocumentFromPath(filePath);
+    if (ok) {
+      showToast('Documento cargado en WordCraft.', 'success');
+    } else {
+      showToast('No se pudo abrir el documento en WordCraft.', 'error');
+    }
+  }, []);
+
+  const handleCanvasDropAsset = useCallback(async (asset: { path: string; name: string; isImage: boolean; isEditableDoc: boolean }) => {
+    if (asset.isImage) {
+      await handleInsertAssetImage(asset.path);
+    } else if (asset.isEditableDoc) {
+      await handleOpenAssetDocument(asset.path);
+    }
+  }, [handleInsertAssetImage, handleOpenAssetDocument]);
+
+  const handleAddExternalFilesFromEditorSidebar = useCallback(async (droppedPaths: string[]) => {
+    if (!droppedPaths.length) return;
+    setFiles((prev) => Array.from(new Set([...prev, ...droppedPaths])));
+    for (const p of droppedPaths) {
+      await analyzeFile(p);
+    }
+  }, []);
+
   const isPageColor = (page: PageAnalysis): boolean => {
     return isColorPage(page, printColorMode);
   };
@@ -945,7 +1119,8 @@ const App: React.FC = () => {
 
       // If print succeeded, save sale and generate ticket
       // Tomar primer archivo como identificador principal o resumen
-      const mainFile = files[0].split(/[\\/]/).pop() || 'Varios';
+      const firstFilePath = files[0] || analysisResults[0]?.path || 'Documento_WordCraft';
+      const mainFile = firstFilePath.split(/[\\/]/).pop() || 'Varios';
       const { rows: printRows, cols: printCols } = getLayoutDimensions(imageLayout, orientation);
       const pagesPerSheet = printRows * printCols;
       const sheetsPerSet = Math.max(1, Math.ceil(printItems.length / pagesPerSheet));
@@ -1230,13 +1405,13 @@ const App: React.FC = () => {
             <div className="preview-toolbar" aria-label="Herramientas de previsualización">
               <div className="preview-toolbar-title">
                 <span className="toolbar-dot"></span>
-                <span>
-                  Hoja: <strong>{paperSize}</strong>
-                  <span className="toolbar-dims-badge">
-                    {PAPER_SPECS[paperSize] ? (orientation === 'landscape' ? `${PAPER_SPECS[paperSize].heightInches}" × ${PAPER_SPECS[paperSize].widthInches}"` : `${PAPER_SPECS[paperSize].widthInches}" × ${PAPER_SPECS[paperSize].heightInches}"`) : ''}
-                  </span>
-                  · {orientation === 'portrait' ? 'Vertical 📄' : 'Horizontal 📃'}
-                  · <strong>{imageLayout}</strong> {imageLayout === 1 ? 'foto' : 'fotos'}/página
+                <span>
+                  Hoja: <strong>{paperSize}</strong>
+                  <span className="toolbar-dims-badge">
+                    {PAPER_SPECS[paperSize] ? (orientation === 'landscape' ? `${PAPER_SPECS[paperSize].heightInches}" × ${PAPER_SPECS[paperSize].widthInches}"` : `${PAPER_SPECS[paperSize].widthInches}" × ${PAPER_SPECS[paperSize].heightInches}"`) : ''}
+                  </span>
+                  · {orientation === 'portrait' ? 'Vertical 📄' : 'Horizontal 📃'}
+                  · <strong>{imageLayout}</strong> {imageLayout === 1 ? 'foto' : 'fotos'}/página
                 </span>
               </div>
               <div className="preview-toolbar-actions">
@@ -1639,9 +1814,15 @@ const App: React.FC = () => {
   };
 
   return (
-    <div className={`app-container ${theme === 'light' ? 'light-theme' : ''}`}>
+    <div className={`app-container ${theme === 'light' ? 'light-theme' : ''} ${activeTab === 'editor' && isEditorFullscreen ? 'editor-fullscreen' : ''}`}>
       {/* Sidebar Controls */}
-      <div className="sidebar" style={{ width: `${sidebarWidth}px` }}>
+      <div
+        className="sidebar"
+        style={{
+          width: `${sidebarWidth}px`,
+          display: activeTab === 'editor' && isEditorFullscreen ? 'none' : undefined,
+        }}
+      >
         <div className="brand-section">
           <img src={logo} alt="PrintStudio Pro" className="brand-image" style={{width:48, height:48, borderRadius:8, marginRight:10}} />
           <div style={{display:'flex', flexDirection:'column', flex: 1}}>
@@ -1659,6 +1840,32 @@ const App: React.FC = () => {
             aria-label={theme === 'dark' ? 'Cambiar a tema claro' : 'Cambiar a tema oscuro'}
           >
             {theme === 'dark' ? '☀' : '☾'}
+          </button>
+        </div>
+
+        {activeTab === 'editor' ? (
+          <EditorFilesSidebar
+            assets={editorSidebarAssets}
+            isSyncing={isSyncingWordCraft}
+            onAddFiles={handleSelectFiles}
+            onDropExternalFiles={handleAddExternalFilesFromEditorSidebar}
+            onCopyImage={handleCopyAssetImage}
+            onInsertImage={handleInsertAssetImage}
+            onOpenDocument={handleOpenAssetDocument}
+            onSyncToPrintManager={handleSyncAndPreviewFromEditor}
+          />
+        ) : (
+        <>
+
+        <div className="sidebar-group">
+          <span className="sidebar-title">HERRAMIENTAS</span>
+          <button
+            type="button"
+            className="button button-primary"
+            style={{ width: '100%', marginBottom: '10px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', fontSize: '14px', padding: '10px' }}
+            onClick={openEditorTab}
+          >
+            📝 Editor estilo Word
           </button>
         </div>
 
@@ -2378,9 +2585,12 @@ const App: React.FC = () => {
             </div>
           )}
         </div>
+        </>
+        )}
       </div>
       <div
         className="sidebar-resizer"
+        style={{ display: activeTab === 'editor' && isEditorFullscreen ? 'none' : undefined }}
         onPointerDown={handleSidebarResize}
         role="separator"
         aria-label="Redimensionar panel lateral"
@@ -2467,9 +2677,15 @@ const App: React.FC = () => {
           <div className="tabs">
             <button 
               className={`tab-btn ${activeTab === 'scan' ? 'active' : ''}`}
-              onClick={() => setActiveTab('scan')}
+              onClick={switchToScanTab}
             >
               🖥️ Escáner y Precios
+            </button>
+            <button 
+              className={`tab-btn ${activeTab === 'editor' ? 'active' : ''}`}
+              onClick={openEditorTab}
+            >
+              📝 Editor Word
             </button>
             <button 
               className={`tab-btn ${activeTab === 'history' ? 'active' : ''}`}
@@ -2488,7 +2704,22 @@ const App: React.FC = () => {
           </div>
         </div>
 
-        {activeTab === 'scan' ? renderScanTab() : renderHistoryTab()}
+        <div className="tab-stage">
+          {activeTab === 'scan' && renderScanTab()}
+          {activeTab === 'history' && renderHistoryTab()}
+          {hasOpenedEditor && (
+            <WordCraftEditorTab
+              ref={wordCraftRef}
+              isVisible={activeTab === 'editor'}
+              isFullscreen={isEditorFullscreen}
+              isSyncing={isSyncingWordCraft}
+              onToggleFullscreen={() => setIsEditorFullscreen((prev) => !prev)}
+              onSyncAndPreview={handleSyncAndPreviewFromEditor}
+              onCanvasDropAsset={handleCanvasDropAsset}
+              onDirtyChange={setWordCraftDirty}
+            />
+          )}
+        </div>
       </div>
 
       {/* Ticket Modal popup */}

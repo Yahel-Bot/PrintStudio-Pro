@@ -1,9 +1,6 @@
 name: Build & Release PrintStudio Pro
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       tag_name:

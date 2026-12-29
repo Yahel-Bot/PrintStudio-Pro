@@ -12,9 +12,21 @@ const uploadAcceptValue = [...allowedExtensions].map(extension => `.${extension}
 const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100 MB
 const MAX_FILE_COUNT = 50;
 
-function startRemoteServer(port, uploadDir, userDataDir, onFileReceived, allowedToken, getSaleById) {
+function resolveDefaultWordcraftDir() {
+    const localDir = path.join(__dirname, 'wordcraft-web');
+    const unpackedDir = localDir.includes('app.asar')
+        ? localDir.replace('app.asar', 'app.asar.unpacked')
+        : null;
+    if (unpackedDir && fs.existsSync(path.join(unpackedDir, 'index.html'))) {
+        return unpackedDir;
+    }
+    return localDir;
+}
+
+function startRemoteServer(port, uploadDir, userDataDir, onFileReceived, allowedToken, getSaleById, options = {}) {
     const app = express();
     app.use(cors());
+    const wordcraftDir = options.wordcraftDir || resolveDefaultWordcraftDir();
 
     // Request timeout middleware (120s matching client)
     app.use((req, res, next) => {
@@ -198,10 +210,35 @@ function startRemoteServer(port, uploadDir, userDataDir, onFileReceived, allowed
         app.post('/upload', upload.array('files'), handleUploadPost);
     }
 
+    // Rutas para el editor embebido WordCraft (WebAssembly)
+    app.get('/wordcraft/status', (req, res) => {
+        const available = fs.existsSync(path.join(wordcraftDir, 'index.html'));
+        res.setHeader('Cache-Control', 'no-cache');
+        res.json({ available });
+    });
+
+    app.use('/wordcraft', express.static(wordcraftDir, {
+        setHeaders: (res, filePath) => {
+            const ext = path.extname(filePath).toLowerCase();
+            if (ext === '.wasm') {
+                res.setHeader('Content-Type', 'application/wasm');
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else if (ext === '.js' || ext === '.css') {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else if (ext === '.html') {
+                res.setHeader('Cache-Control', 'no-cache');
+            }
+        }
+    }));
+
+    app.use('/wordcraft', (req, res) => {
+        res.status(404).send('Recurso de WordCraft no encontrado.');
+    });
+
     // Fallback: cualquier ruta GET no reconocida muestra la página de subida
     app.use((req, res, next) => {
         if (req.method !== 'GET') return next();
-        if (req.path.startsWith('/ticket') || req.path.startsWith('/local-files') || req.path.startsWith('/ping')) {
+        if (req.path.startsWith('/ticket') || req.path.startsWith('/local-files') || req.path.startsWith('/ping') || req.path.startsWith('/wordcraft')) {
             return next();
         }
         serveUploadPage(req, res);

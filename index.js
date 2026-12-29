@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -238,6 +238,27 @@ function getPythonCommand() {
     return 'python';
 }
 
+// Helper para encontrar WordCraft CLI
+function getWordCraftCommand() {
+    const candidates = [
+        path.join(__dirname, 'bin', 'wordcraft-cli.exe'),
+        ...(app.isPackaged
+            ? [path.join(process.resourcesPath, 'app.asar.unpacked', 'bin', 'wordcraft-cli.exe')]
+            : []),
+        path.join(app.getPath('userData'), 'bin', 'wordcraft-cli.exe'),
+        'C:\\Users\\yahel\\Downloads\\wordcraft-main\\wordcraft-main\\target\\release\\wordcraft-cli.exe',
+        'wordcraft-cli'
+    ];
+    for (const candidate of candidates) {
+        try {
+            if (candidate.includes('\\') && fs.existsSync(candidate)) {
+                return candidate;
+            }
+        } catch (e) {}
+    }
+    return 'wordcraft-cli';
+}
+
 // IPC Handlers
 ipcMain.handle('get-app-version', async () => {
     return versionManifest;
@@ -377,6 +398,28 @@ ipcMain.handle('convert-office', async (event, filePath) => {
     });
 });
 
+ipcMain.handle('open-wordcraft', async (event, filePath) => {
+    return new Promise((resolve) => {
+        try {
+            const wordcraftPath = getWordCraftCommand();
+            const args = filePath ? ['run', filePath] : ['run'];
+
+            execFile(wordcraftPath, args, {
+                windowsHide: false
+            }, (error, stdout, stderr) => {
+                if (error) {
+                    console.error(`Error al abrir WordCraft: ${error.message}`);
+                    return resolve({ success: false, message: error.message });
+                }
+                resolve({ success: true });
+            });
+        } catch (err) {
+            console.error('Error inesperado al abrir WordCraft:', err);
+            resolve({ success: false, message: err.message });
+        }
+    });
+});
+
 ipcMain.handle('analyze-image', async (event, filePath) => {
     try {
         const userDataPath = app.getPath('userData');
@@ -404,6 +447,85 @@ ipcMain.handle('analyze-image', async (event, filePath) => {
     } catch (err) {
         console.error("Error en analyze-image handler:", err);
         throw err;
+    }
+});
+
+ipcMain.handle('analyze-wordcraft-pages', async (event, pages) => {
+    try {
+        if (!Array.isArray(pages) || pages.length === 0) return [];
+        const userDataPath = app.getPath('userData');
+        const tempDir = path.join(userDataPath, 'temp');
+        if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+
+        const stamp = Date.now();
+        const analyzed = [];
+        for (let i = 0; i < pages.length; i++) {
+            const item = pages[i];
+            if (!item || !item.base64Png) continue;
+            const cleanBase64 = String(item.base64Png).replace(/^data:image\/\w+;base64,/, '');
+            const fileName = `wordcraft_live_${stamp}_p${i + 1}.png`;
+            const targetPath = path.join(tempDir, fileName);
+            fs.writeFileSync(targetPath, Buffer.from(cleanBase64, 'base64'));
+
+            const result = await analizador.analizar(targetPath);
+            const relativePath = path.relative(userDataPath, targetPath).replace(/\\/g, '/');
+            const encodedPath = relativePath.split('/').map(encodeURIComponent).join('/');
+            analyzed.push({
+                ...result,
+                pageIndex: typeof item.pageIndex === 'number' ? item.pageIndex : i,
+                image_path: `http://localhost:${SERVER_PORT}/local-files/${encodedPath}`
+            });
+        }
+        return analyzed;
+    } catch (err) {
+        console.error('Error en analyze-wordcraft-pages:', err);
+        throw err;
+    }
+});
+
+ipcMain.handle('copy-image-to-clipboard', async (event, filePath) => {
+    try {
+        if (!filePath || !fs.existsSync(filePath)) {
+            return { success: false, error: 'Archivo no encontrado' };
+        }
+        const userDataPath = app.getPath('userData');
+        const tempDir = path.join(userDataPath, 'temp');
+        if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+
+        const normalizedPath = await normalizeImageForAnalysis(filePath, tempDir);
+        const img = nativeImage.createFromPath(normalizedPath);
+        if (img.isEmpty()) {
+            return { success: false, error: 'No se pudo cargar la imagen para el portapapeles' };
+        }
+        clipboard.writeImage(img);
+        return { success: true };
+    } catch (err) {
+        console.error('Error en copy-image-to-clipboard:', err);
+        return { success: false, error: err.message };
+    }
+});
+
+ipcMain.handle('read-file-bytes', async (event, filePath, options = {}) => {
+    try {
+        if (!filePath || !fs.existsSync(filePath)) {
+            return { success: false, error: 'Archivo no encontrado' };
+        }
+        let targetPath = filePath;
+        if (options && options.asPng) {
+            const userDataPath = app.getPath('userData');
+            const tempDir = path.join(userDataPath, 'temp');
+            if (!fs.existsSync(tempDir)) fs.mkdirSync(tempDir, { recursive: true });
+            targetPath = await normalizeImageForAnalysis(filePath, tempDir);
+        }
+        const buf = fs.readFileSync(targetPath);
+        return {
+            success: true,
+            name: path.basename(filePath),
+            base64: buf.toString('base64')
+        };
+    } catch (err) {
+        console.error('Error en read-file-bytes:', err);
+        return { success: false, error: err.message };
     }
 });
 
@@ -818,7 +940,7 @@ function getPaperSizeMicrons(paperSize, orientation) {
         'Carta': [215900, 279400],
         'Oficio': [215900, 355600],
         'Oficio México': [215900, 340360],
-        'A4': [210000, 297000],
+        'A4': [210000, 297000],
 
         'Doble Carta / Tabloide': [279400, 431800]
     };
