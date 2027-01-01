@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef, useImperativeHandle, forwardRef } from 'react';
+import { PrintIcon, FitIcon, RefreshIcon } from './Icons';
 
 export interface RenderedWordCraftPage {
   pageIndex: number;
@@ -207,13 +208,13 @@ export const WordCraftEditorTab = forwardRef<WordCraftEditorHandle, WordCraftEdi
 
   return (
     <div
-      className={`editor-tab-container ${isVisible ? 'is-visible' : 'is-hidden'}`}
+      className={`ps-card ps-editor-frame ${isVisible ? 'is-visible' : 'is-hidden'}`}
       aria-hidden={!isVisible}
     >
-      <div className="editor-tab-toolbar">
-        <div className="editor-tab-status">
+      <div className="ps-editor-toolbar">
+        <div className="ps-editor-status">
           <span
-            className={`editor-tab-dot ${
+            className={`ps-status-dot ${
               isAvailable === false
                 ? 'error'
                 : editorReady || isLoaded
@@ -232,45 +233,48 @@ export const WordCraftEditorTab = forwardRef<WordCraftEditorHandle, WordCraftEdi
           </span>
         </div>
 
-        <div className="editor-tab-actions">
+        <div className="ps-editor-actions">
           <button
             type="button"
-            className="editor-tab-btn editor-tab-btn-primary"
+            className="ps-btn ps-btn-primary ps-btn-sm"
             disabled={isSyncing}
             onClick={onSyncAndPreview}
             title="Sincronizar páginas del editor con el Escáner para ver vista previa y calcular precio"
           >
-            {isSyncing ? '⏳ Sincronizando...' : '🖨️ Vista previa y precio'}
+            <PrintIcon size={14} />
+            <span>{isSyncing ? 'Sincronizando...' : 'Vista previa y precio'}</span>
           </button>
           <button
             type="button"
-            className="editor-tab-btn"
+            className="ps-btn ps-btn-secondary ps-btn-sm"
             onClick={onToggleFullscreen}
             title={isFullscreen ? 'Mostrar panel lateral de archivos' : 'Ocultar panel lateral para editar a pantalla completa'}
           >
-            {isFullscreen ? '🗗 Mostrar panel' : '⛶ Pantalla completa'}
+            <FitIcon size={14} />
+            <span>{isFullscreen ? 'Mostrar panel' : 'Pantalla completa'}</span>
           </button>
           <button
             type="button"
-            className="editor-tab-btn"
+            className="ps-btn ps-btn-secondary ps-btn-sm"
             onClick={handleToggleRenderer}
             title="Cambiar entre aceleración WebGPU automática y modo compatible WebGL2"
           >
-            {useWebGL ? '🛡️ WebGL2' : '⚡ WebGPU'}
+            <span>{useWebGL ? 'WebGL2' : 'WebGPU'}</span>
           </button>
           <button
             type="button"
-            className="editor-tab-btn"
+            className="ps-icon-btn"
             onClick={handleReload}
             title="Recargar el editor"
+            aria-label="Recargar el editor"
           >
-            🔄 Recargar
+            <RefreshIcon size={15} />
           </button>
         </div>
       </div>
 
       {isAvailable === false ? (
-        <div className="editor-tab-fallback">
+        <div className="ps-editor-fallback">
           <h3>No se encontraron los archivos del editor WordCraft</h3>
           <p>
             Verifica que la carpeta <code>wordcraft-web/</code> esté compilada y disponible en la
@@ -278,10 +282,11 @@ export const WordCraftEditorTab = forwardRef<WordCraftEditorHandle, WordCraftEdi
           </p>
           <button
             type="button"
-            className="button button-primary"
+            className="ps-btn ps-btn-primary"
             onClick={handleReload}
           >
-            🔄 Reintentar
+            <RefreshIcon size={15} />
+            <span>Reintentar</span>
           </button>
         </div>
       ) : (
@@ -290,7 +295,7 @@ export const WordCraftEditorTab = forwardRef<WordCraftEditorHandle, WordCraftEdi
           key={`${reloadKey}-${useWebGL ? 'webgl' : 'auto'}`}
           src={iframeSrc}
           title="WordCraft Editor"
-          className="editor-tab-iframe"
+          className="ps-editor-iframe"
           allow="fullscreen; clipboard-read; clipboard-write; local-fonts"
           allowFullScreen
           onLoad={() => setIsLoaded(true)}
